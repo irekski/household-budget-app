@@ -1,0 +1,33 @@
+// Static guards for the forms layout fix (runs in CI, no browser needed).
+import { readFileSync } from "node:fs";
+const css = readFileSync(new URL("../src/ui/styles.css", import.meta.url), "utf8");
+const motion = readFileSync(new URL("../src/ui/motion.js", import.meta.url), "utf8");
+const app = readFileSync(new URL("../src/ui/app.js", import.meta.url), "utf8");
+const month = readFileSync(new URL("../src/ui/monthview.js", import.meta.url), "utf8");
+let pass = 0, fail = 0;
+const check = (n, c) => { console.log((c ? "PASS " : "FAIL ") + n); c ? pass++ : fail++; };
+// .sheet sets display:flex, which beats the browser's dialog:not([open]){display:none}; the override must stay.
+check("closed sheet is hidden", /\.sheet:not\(\[open\]\)\s*\{\s*display:\s*none/.test(css));
+const sheetFlex = css.search(/\.sheet\s*\{[^}]*display:\s*flex/), hide = css.search(/\.sheet:not\(\[open\]\)/);
+check("hide rule comes after .sheet display:flex", sheetFlex >= 0 && hide > sheetFlex);
+check("sheet animates in and out", /\.sheet\[open\]\s*\{[^}]*animation/.test(css) && /\.sheet\.closing\s*\{[^}]*animation/.test(css));
+check("reduced motion turns sheet animation off", /prefers-reduced-motion:\s*reduce\)[\s\S]*\.sheet\[open\][\s\S]*animation:\s*none/.test(css));
+check("widget grid has fixed row units on wide screens", /\.mgrid\.wgrid\s*\{[^}]*grid-auto-rows:\s*var\(--row\)/.test(css) && /\.mgrid\.wgrid\.cols-3/.test(css));
+check("motion helpers exported", ["installSheetMotion", "installDetailsMotion"].every((f) => new RegExp("export function " + f).test(motion)));
+check("details motion respects reduced motion", /reduceMotion\(\)/.test(motion.split("export function installDetailsMotion")[1] || ""));
+check("app installs sheet + details motion", /installSheetMotion\(/.test(app) && /installDetailsMotion\(/.test(app));
+check("cards scroll inside fixed cells (collapse never moves other cards)", /\.mgrid\.wgrid > \[data-card\] \{ height: 100%; overflow: auto/.test(css));
+check("Shift income hidden by default; shifts editable from day panel + Expected income", /hidden: \["shifts", "tile:fun"\]/.test(month) && (month.match(/data-shift=/g) || []).length >= 2);
+check("Bills & income opens shift rows in the shift form", /isShiftItem\(it\)\) openShiftForm\(state, it\)/.test(app));
+const html = readFileSync(new URL("../src/ui/app.html", import.meta.url), "utf8");
+check("+ menu lists every add/log action", ["spend", "fun", "shift", "income", "bill", "balance"].every((k) => html.includes(`data-add="${k}"`)));
+check("quick-action row removed from Month", !/month-acts/.test(month));
+check("+ menu motion respects reduced motion", /prefers-reduced-motion: reduce\) \{ \.fab > span, \.fab-menu/.test(css));
+check("Categories card is a donut", /function donutCard\(/.test(month) && /\.dn-seg/.test(css));
+check("Edit layout uses the pointer/FLIP drag module", /from "\.\/layoutdrag\.js"/.test(month));
+check("summary tiles: tap to edit caps via existing setters", ["setGroceryCap", "setEatingOutCap", "setShoppingCap", "setFunCap"].every((f) => month.includes(`set: "${f}"`)));
+check("summary tiles drag with the same module", /wireLayoutDrag\([^\n]*grid: "#sum-strip", attr: "tile"/.test(month));
+check("busy days fold (Nov 20 test case) and remember expansion", /DAY_COLLAPSE_AT = 5, DAY_SHOW = 4/.test(month) && /DAY_OPEN/.test(month));
+check("calendar colour key behind a Key button, hidden by default", /data-legend-btn/.test(month) && /id="cal-key"[^\n]*KEY_OPEN\.v \? "" : " hidden"/.test(month) && /\.key-pop\[hidden\] \{ display: none; \}/.test(css));
+console.log(`layout-css: ${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);

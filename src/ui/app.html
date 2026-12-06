@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en-CA">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f3f7f6" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#14171a" media="(prefers-color-scheme: dark)">
+<title>Household Budget</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo-mark small" aria-hidden="true">$</span><span>Household Budget</span></div>
+  <nav class="tabs" id="tabs" aria-label="Sections">
+    <button data-tab="month" class="active"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v15H4zM4 10h16M9 3v4M15 3v4"/></svg><span>Month</span></button>
+    <button data-tab="lists"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg><span>Bills & income</span></button>
+    <button data-tab="activity"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 109-9 9 9 0 00-6.4 2.6L3 8M3 3v5h5M12 7v5l3 2"/></svg><span>Activity</span></button>
+  </nav>
+  <div class="top-actions">
+    <button id="undo-btn" class="btn ghost" title="Undo the last change">Undo</button>
+    <button id="theme-btn" class="btn ghost icon" title="Light or dark" aria-label="Switch light or dark">◐</button>
+    <button id="logout-btn" class="btn ghost" title="Sign out">Sign out</button>
+  </div>
+</header>
+<div id="whatif-banner" class="banner" hidden>
+  <span>Showing a what-if, not your saved plan.</span>
+  <span class="banner-actions"><button class="btn small" id="banner-reset">Reset</button><button class="btn small primary" id="banner-save">Save as my plan</button></span>
+</div>
+<main id="view" class="view" aria-live="polite"><p class="muted pad">Loading…</p></main>
+<div id="fab-menu" class="fab-menu" role="menu" aria-label="Add or log" hidden>
+  <button type="button" role="menuitem" data-add="spend"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v12H4zM4 11h16M8 15h3"/></svg><span>Log a spend</span></button>
+  <button type="button" role="menuitem" data-add="fun"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4h8v5a4 4 0 01-8 0zM5 5h3M16 5h3M12 13v4M8 20h8"/></svg><span>Log fun money</span></button>
+  <button type="button" role="menuitem" data-add="shift"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5l3 2M12 3a9 9 0 110 18 9 9 0 010-18"/></svg><span>Log shift income</span></button>
+  <button type="button" role="menuitem" data-add="income"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg><span>Add income</span></button>
+  <button type="button" role="menuitem" data-add="bill"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v18l-2-1.5-1.5 1.5-1.5-1.5-1.5 1.5L9 19.5 7 21zM10 8h4M10 12h4"/></svg><span>Add a bill</span></button>
+  <button type="button" role="menuitem" data-add="balance"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10l8-5 8 5M6 10v8M10 10v8M14 10v8M18 10v8M4 20h16"/></svg><span>Update chequing</span></button>
+</div>
+<button id="fab" class="fab" aria-label="Add or log something" aria-haspopup="menu" aria-expanded="false" aria-controls="fab-menu"><span aria-hidden="true">+</span></button>
+<dialog id="sheet" class="sheet"><form id="sheet-form" method="dialog"></form></dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="/app.js"></script>
+</body>
+</html>

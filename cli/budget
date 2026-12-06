@@ -1,0 +1,472 @@
+#!/usr/bin/env node
+// Command-line access to the owner's household budget app for bots.
+// Token file: set BUDGET_SECRET_FILE (a file containing BOT_TOKEN=...). Base URL: budget.config.json next to this script, or BUDGET_URL.
+const fs = require("fs"), path = require("path");
+const HERE = __dirname;
+const CONFIG = process.env.BUDGET_CONFIG || path.join(HERE, "budget.config.json");
+const SECRET = process.env.BUDGET_SECRET_FILE || path.join(require("os").homedir(), ".config", "household-budget", "token");
+
+const HELP = `Usage: budget <command> [options] --bot "<your bot name>"
+
+Read:
+  budget list [--group income|bill|subscription|debt|account|oneoff] [--json]
+  budget summary                      Balance today, next low point, safe weekly spend, card payoff
+  budget log [--limit 20]             Recent changes (who, when, what)
+  budget get <id>                     One item as JSON
+  budget groceries [--month YYYY-MM] [--json]   Grocery cap, spent, left, days left (this month unless --month)
+  budget fun [--month YYYY-MM] [--json]           Fun money: spent vs monthly budget (tracking only)
+  budget eating-out [--month YYYY-MM] [--json]  Eating out log: spent, by place, entries (still in the forecast)
+  budget shopping [--month YYYY-MM] [--json]    Shopping log: spent, by store, entries (still in the forecast)
+  budget invest summary [--json]                Investments: book, market, gain, per account, room
+  budget invest list [--account RRSP|GOAL|TFSA] [--json]
+  budget shifts [--month YYYY-MM] [--json]      Sam's picked-up shifts paid in a month (all shifts without --month)
+  budget income [--month YYYY-MM] [--json]      Expected vs actual income for a month (with each line's item id)
+
+Add (each prints the new item's id):
+  budget add-bill         --name "Fibre internet" --amount 85 --day 5 [--category "Utilities and phone"]
+  budget add-subscription --name "Streamly" --amount 15.81 --day 3
+  budget add-income       --name "Bonus" --amount 500 --every-2-weeks-from 2026-11-06
+  budget add-debt         --name "Loan" --amount 120 --day 15 [--balance 2400] [--apr 9.9]
+  budget add-account      --name "Savings 1003" --balance 250 [--kind asset|liability] [--counts-as-cash true|false]
+  budget spend            --amount 42.10 --what "Pharmacy" [--date 2026-10-25] [--category Health]
+  budget receive          --amount 300 --what "Refund" [--date 2026-10-25]
+    Grocery spends: budget spend --amount 85 --what "Fresh Market" --category Groceries (counts against the grocery cap)
+    Eating out: budget spend --amount 31.34 --what "DashDine (Blend Burger)" --category "Eating out"
+    Shopping:   budget spend --amount 64.99 --what "ShopSphere" --category Shopping
+    Fun money (tracking only, NOT in the forecast; already in the bank balance):
+      budget spend   --amount 50  --what "Movie night" --date 2026-11-03 --category "Fun money"
+
+  budget shift            --amount 312.40 --date 2027-01-25 --paid 2027-02-05 [--hours 8] [--note "nights"]
+    Sam's picked-up shift: REAL income, counted in the forecast on the --paid date (business day before
+    on weekends/holidays). --paid is required; leave it out to see her regular paydays after the shift.
+
+  Schedules for add-*: --day 5 | --day 5,20 (monthly) | --every-2-weeks-from DATE | --weekly-from DATE | --once DATE
+  Optional for add-*: --from DATE --until DATE --note "..." --category "..." --off
+
+Change:
+  budget update <id> [--amount 90] [--name ...] [--category Health] [--day 6] [--from DATE] [--until DATE] [--note ...] [--balance ...] [--apr ...] [--as-of DATE]
+  budget set-balance <id> <amount> [--as-of DATE]   Set an account's balance (as of today unless --as-of)
+  budget cash <id> on|off                           Count an account's balance in the forecast's starting cash, or not
+  budget grocery-cap <amount>|off                   Set the monthly grocery cap (same every month), or remove it
+  budget fun-cap <amount>|off                     Set the monthly Fun money budget (tracking only), or remove it
+  budget eating-out-cap <amount>|off                Set the monthly Eating out cap (display only), or remove it
+  budget shopping-cap <amount>|off                  Set the monthly Shopping cap (display only), or remove it
+  budget invest snapshot --account RRSP --cash 12.34 --holding ETF1:7:40.44:41.20 [--holding ...] [--date YYYY-MM-DD]
+  budget invest contribution --account GOAL --amount 150 --source pay [--date YYYY-MM-DD]
+  budget invest room --account TFSA --amount 6000 [--note "unverified"] [--as-of DATE]   # amount off removes it
+  budget on <id>       budget off <id>       budget delete <id>
+  budget shift-update <id> [--amount X] [--date D] [--paid D] [--hours H|none] [--note ...]
+  budget shift-delete <id>                          Remove a logged shift (undo brings it back; alias shift-remove)
+  budget received <id> <amount> [--date YYYY-MM-DD] [--for YYYY-MM-DD]
+    Record what an income actually paid. --date = the day it landed (default today). --for = which expected
+    deposit it is (default: the nearest expected date for that income with nothing recorded yet).
+    Record only: the forecast keeps using the schedule and your account balances. Again to correct it.
+  budget unreceive <id> [--for YYYY-MM-DD]          Clear a recorded actual (default: that income's latest one)
+  budget undo          Undo the most recent change (anyone's)
+
+Your bot name: --bot "Helper" (or set BUDGET_BOT). It's recorded in the activity log.
+Dates are YYYY-MM-DD. Amounts are CAD, positive numbers.`;
+
+function die(msg, code = 1) { process.stderr.write(msg + "\n"); process.exit(code); }
+function parse(argv) {
+  const pos = [], opt = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const k = a.slice(2);
+      const n = argv[i + 1];
+      if (n === undefined || n.startsWith("--")) opt[k] = true;
+      else if (k === "holding" || k === "holdings") { if (!Array.isArray(opt.holding)) opt.holding = opt.holding && opt.holding !== true ? [opt.holding] : []; opt.holding.push(n); i++; }
+      else { opt[k] = n; i++; }
+    } else pos.push(a);
+  }
+  return { pos, opt };
+}
+function config() {
+  let base = process.env.BUDGET_URL;
+  if (!base) { try { base = JSON.parse(fs.readFileSync(CONFIG, "utf8")).baseUrl; } catch { die("Can't read " + CONFIG); } }
+  let token;
+  try { token = (fs.readFileSync(SECRET, "utf8").match(/^BOT_TOKEN=(.+)$/m) || [])[1]; } catch { die("Can't read the token file " + SECRET); }
+  if (!token) die("No BOT_TOKEN in " + SECRET);
+  return { base: base.replace(/\/+$/, ""), token: token.trim() };
+}
+async function call(method, p, body, bot) {
+  const { base, token } = config();
+  const r = await fetch(base + p, { method, headers: { Authorization: "Bearer " + token, "X-Bot-Name": bot, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) die(`Error ${r.status}: ${j.error || r.statusText}`);
+  return j;
+}
+const money = (n) => (n === null || n === undefined ? "–" : (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+function scheduleFrom(o, required) {
+  if (o.day) return { type: "monthly", days: String(o.day).split(/[ ,]+/).filter(Boolean).map(Number) };
+  if (o["every-2-weeks-from"]) return { type: "biweekly", anchor: o["every-2-weeks-from"] };
+  if (o["weekly-from"]) return { type: "weekly", anchor: o["weekly-from"] };
+  if (o.once) return { type: "once", date: o.once };
+  if (required) die("Say when: --day 5 | --every-2-weeks-from DATE | --weekly-from DATE | --once DATE");
+  return undefined;
+}
+function common(o, b) {
+  if (o.name) b.label = o.name;
+  if (o.amount !== undefined) b.amount = o.amount;
+  if (o.category) b.category = o.category;
+  if (o.note !== undefined) b.note = o.note === true ? "" : o.note;
+  if (o.from) b.from = o.from === "none" ? null : o.from;
+  if (o.until) b.until = o.until === "none" ? null : o.until;
+  if (o.balance !== undefined) b.balance = o.balance;
+  if (o.apr !== undefined) b.apr = o.apr;
+  if (o["as-of"]) b.asOf = o["as-of"];
+  if (o.kind) b.kind = o.kind;
+  if (o["counts-as-cash"] !== undefined) b.counts_as_cash = o["counts-as-cash"] === true ? true : String(o["counts-as-cash"]);
+  if (o.off) b.on = false;
+  return b;
+}
+function localToday() { return new Intl.DateTimeFormat("en-CA", { timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date()); }
+function when(it) {
+  const s = it.schedule || {};
+  let t = s.type === "monthly" ? "day " + s.days.join(",") : s.type === "biweekly" ? "every 2 wks from " + s.anchor : s.type === "weekly" ? "weekly from " + s.anchor : s.type === "once" ? s.date : "";
+  if (it.from) t += " from " + it.from;
+  if (it.until) t += " until " + it.until;
+  return t;
+}
+
+(async () => {
+  const { pos, opt } = parse(process.argv.slice(2));
+  const cmd = pos[0];
+  if (!cmd || cmd === "help" || opt.help) { console.log(HELP); return; }
+  const bot = String(opt.bot || process.env.BUDGET_BOT || "");
+  if (!bot || bot === "true") die('Say who you are with --bot "Your bot name" (or set BUDGET_BOT).');
+  switch (cmd) {
+    case "income": {
+      const month = opt.month && opt.month !== true ? opt.month : "";
+      const r = await call("GET", "/api/income" + (month ? "?month=" + month : ""), null, bot);
+      if (opt.json) { console.log(JSON.stringify(r, null, 2)); return; }
+      const pad = (t, n) => String(t).padEnd(n), lpad = (t, n) => String(t).padStart(n);
+      console.log(`Income ${r.month} (today ${r.today}): expected vs actual`);
+      console.log(pad("Expected", 12) + pad("Income", 34) + lpad("Expected", 12) + "   " + pad("Actual", 24) + lpad("Diff", 11) + "  id");
+      for (const x of r.rows) {
+        const act = x.actual ? `${money(x.actual.amount)} on ${x.actual.date}${x.actual.auto ? " (one-off)" : ""}` : x.inBalance ? "Not recorded (in balance)" : x.late ? "Pending (late)" : "Pending";
+        const diff = x.diff === null ? "" : (x.diff > 0 ? "+" : "") + money(x.diff);
+        console.log(pad(x.expectedDate, 12) + pad(x.label.slice(0, 32), 34) + lpad(x.expected === null ? "(unscheduled)" : money(x.expected), 12) + "   " + pad(act, 24) + lpad(diff, 11) + "  " + x.id);
+      }
+      const t = r.totals;
+      console.log(`Total expected ${money(t.expected)} | received ${money(t.actual)} of ${money(t.expectedReceived)} expected so far (${t.diff >= 0 ? "+" : ""}${money(t.diff)}) | pending ${money(t.pending)} (${t.pendingCount})`);
+      console.log("\nIncome ids: " + r.incomes.filter((i) => i.on).map((i) => `${i.id} (${i.label})`).join(", "));
+      return;
+    }
+    case "received": {
+      const id = pos[1], amount = pos[2] ?? opt.amount;
+      if (!id || amount === undefined || amount === true) die("Usage: budget received <id> <amount> [--date YYYY-MM-DD] [--for YYYY-MM-DD]   (budget income lists the ids)");
+      const body = { amount: String(amount).replace(/[$,]/g, "") };
+      if (opt.date && opt.date !== true) body.date = opt.date;
+      if (opt.for && opt.for !== true) body.for = opt.for;
+      const r = await call("POST", "/api/income/" + encodeURIComponent(id) + "/received", body, bot);
+      const x = r.received;
+      console.log(`${r.item.label}: received ${money(x.amount)} on ${x.date} for the deposit expected ${x.for} (expected ${money(x.expected)}${x.diff ? ", " + (x.diff > 0 ? "+" : "") + money(x.diff) : ", exact"})`);
+      return;
+    }
+    case "unreceive": case "received-clear": {
+      const id = pos[1];
+      if (!id) die("Usage: budget unreceive <id> [--for YYYY-MM-DD]");
+      const r = await call("DELETE", "/api/income/" + encodeURIComponent(id) + "/received" + (opt.for && opt.for !== true ? "?for=" + encodeURIComponent(opt.for) : ""), null, bot);
+      console.log(`Cleared ${money(r.cleared.amount)} received ${r.cleared.date} (expected ${r.cleared.for}). It shows as Pending again.`);
+      return;
+    }
+    case "list": {
+      const { items } = await call("GET", "/api/items", null, bot);
+      const list = opt.group ? items.filter((i) => i.group === opt.group) : items;
+      if (opt.json) { console.log(JSON.stringify(list, null, 2)); return; }
+      let g = "";
+      for (const it of list) {
+        if (it.group !== g) { g = it.group; console.log("\n== " + g.toUpperCase() + " =="); }
+        const amt = it.group === "account" ? money(it.balance) + (it.kind === "liability" ? " owed" : "") + " (as of " + it.asOf + ")" : (it.group === "oneoff" && it.direction === "in" ? "+" : "") + money(it.amount) + "  " + when(it);
+        console.log(`${it.on === false ? "[off] " : ""}${it.counts_as_cash === true || (it.counts_as_cash === undefined && it.role === "primary") ? "[cash] " : ""}${it.label}  ${amt}${it.balance !== undefined && it.group === "debt" ? "  bal " + money(it.balance) : ""}${it.apr !== undefined ? "  " + it.apr + "%" : ""}   id=${it.id}`);
+      }
+      return;
+    }
+    case "get": { const { items } = await call("GET", "/api/items", null, bot); const it = items.find((i) => i.id === pos[1]); if (!it) die("No item " + pos[1]); console.log(JSON.stringify(it, null, 2)); return; }
+    case "summary": {
+      const s = await call("GET", "/api/summary", null, bot);
+      if (opt.json) { console.log(JSON.stringify(s, null, 2)); return; }
+      console.log(`Today ${s.today}
+Starting balance ${s.start}: ${money(s.startBalance)} = ${(s.cashAccounts || []).map((a) => a.label + " " + money(a.balance)).join(" + ")}
+Balance today: ${money(s.balanceToday)}
+Next low point (30 days): ${money(s.nextLow.amount)} on ${s.nextLow.date}
+Lowest through ${s.planEnd}: ${money(s.lowest.amount)} on ${s.lowest.date}
+This month: in ${money(s.thisMonth.in)}, out ${money(s.thisMonth.out)}
+Safe weekly takeout: ${s.safeWeeklyTakeout.cushion === null ? "none" : "$" + s.safeWeeklyTakeout.cushion} to stay above $1,000 (above $0: ${s.safeWeeklyTakeout.zero === null ? "none" : "$" + s.safeWeeklyTakeout.zero})
+Maple Store card paid off: ${s.cardPaidOff}
+Balance on ${s.planEnd}: ${money(s.endBalance)}`);
+      return;
+    }
+    case "log": {
+      const { log } = await call("GET", "/api/log?limit=" + (Number(opt.limit) || 20), null, bot);
+      for (const l of log) console.log(`${l.ts.slice(0, 16).replace("T", " ")}Z  ${l.actor}  [${l.action}${l.undone ? ", undone" : ""}]  ${l.summary}`);
+      return;
+    }
+    case "add-bill": case "add-subscription": case "add-income": case "add-debt": {
+      const group = cmd.slice(4);
+      if (!opt.name || opt.amount === undefined) die("--name and --amount are required");
+      const body = common(opt, { group, schedule: scheduleFrom(opt, true) });
+      const { item } = await call("POST", "/api/items", body, bot);
+      console.log(`Added ${group}: ${item.label} ${money(item.amount)} ${when(item)}  id=${item.id}`);
+      return;
+    }
+    case "add-account": {
+      if (!opt.name || opt.balance === undefined) die("--name and --balance are required");
+      const { item } = await call("POST", "/api/items", common(opt, { group: "account" }), bot);
+      console.log(`Added account: ${item.label} ${money(item.balance)}  id=${item.id}`);
+      return;
+    }
+    case "spend": case "receive": {
+      if (opt.amount === undefined || !(opt.what || opt.name)) die("--amount and --what are required");
+      const { item } = await call("POST", "/api/transactions", { kind: cmd === "spend" ? "expense" : "income", amount: opt.amount, label: opt.what || opt.name, date: opt.date, category: opt.category, note: opt.note }, bot);
+      console.log(`Added one-off ${cmd === "spend" ? "expense" : "income"}: ${item.label} ${money(item.amount)} on ${item.schedule.date}  id=${item.id}`);
+      return;
+    }
+    case "update": {
+      if (!pos[1]) die("Which item? budget update <id> ...");
+      const body = common(opt, {});
+      const s = scheduleFrom(opt, false); if (s) body.schedule = s;
+      if (opt.on) body.on = true;
+      if (!Object.keys(body).length) die("Nothing to change");
+      const { item, unchanged } = await call("PATCH", "/api/items/" + encodeURIComponent(pos[1]), body, bot);
+      console.log(unchanged ? "No change." : `Updated ${item.label}`);
+      return;
+    }
+    case "set-balance": {
+      const id = pos[1], amt = pos[2] ?? opt.balance;
+      if (!id || amt === undefined || amt === true) die("budget set-balance <id> <amount> [--as-of DATE]");
+      const { item, unchanged } = await call("PATCH", "/api/items/" + encodeURIComponent(id), { balance: String(amt), asOf: opt["as-of"] || localToday() }, bot);
+      console.log(unchanged ? "No change." : `${item.label}: ${money(item.balance)} as of ${item.asOf}`);
+      return;
+    }
+    case "cash": {
+      const id = pos[1], v = String(pos[2] || "").toLowerCase();
+      if (!id || !["on", "off", "true", "false", "yes", "no"].includes(v)) die("budget cash <id> on|off");
+      const on = ["on", "true", "yes"].includes(v);
+      const { item, unchanged } = await call("PATCH", "/api/items/" + encodeURIComponent(id), { counts_as_cash: on }, bot);
+      console.log(unchanged ? "No change." : `${item.label} ${on ? "now counts" : "no longer counts"} as cash in the forecast's starting balance`);
+      return;
+    }
+    case "on": case "off": {
+      if (!pos[1]) die(`budget ${cmd} <id>`);
+      const { item } = await call("PATCH", "/api/items/" + encodeURIComponent(pos[1]), { on: cmd === "on" }, bot);
+      console.log(`${item.label} is now ${cmd}`);
+      return;
+    }
+    case "delete": {
+      if (!pos[1]) die("budget delete <id>");
+      await call("DELETE", "/api/items/" + encodeURIComponent(pos[1]), null, bot);
+      console.log("Deleted " + pos[1]);
+      return;
+    }
+    case "groceries": {
+      const month = opt.month && opt.month !== true ? String(opt.month) : "";
+      if (month && !/^\d{4}-\d{2}$/.test(month)) die("--month must look like 2026-11");
+      const g = await call("GET", "/api/groceries" + (month ? "?month=" + month : ""), null, bot);
+      if (opt.json) { console.log(JSON.stringify(g, null, 2)); return; }
+      const span = g.state === "past" ? "final" : g.state === "future" ? "not started" : `${g.daysLeft} day${g.daysLeft === 1 ? "" : "s"} left`;
+      if (g.cap === null) console.log(`Groceries ${g.month} (${span}): no cap set. Spent ${money(g.spent)}.\nSet one with: budget grocery-cap 250`);
+      else console.log(`Groceries ${g.month} (${span}): spent ${money(g.spent)} of ${money(g.cap)} cap. ${g.remaining < 0 ? "Over by " + money(-g.remaining) : "Left " + money(g.remaining)}${g.level === "near" ? " (close to the cap)" : ""}${g.perDayLeft ? ", about " + money(g.perDayLeft) + " a day" : ""}.`);
+      if ((g.stores || []).length) { console.log("By store:"); const w = Math.max(...g.stores.map((x) => x.store.length)); for (const x of g.stores) console.log(`  ${x.store.padEnd(w)}  ${money(x.amount).padStart(10)}  (${x.count} spend${x.count === 1 ? "" : "s"}, ${Math.round(x.share * 100)}%)`); }
+      if ((g.entries || []).length) console.log("Spends:");
+      for (const e of g.entries || []) console.log(`  ${e.date}  ${e.label}  ${money(e.amount)}   id=${e.id}`);
+      if (g.cap !== null && ((g.ignoredWhileCapped || []).length || g.planGroceryRunIgnored)) console.log("Not in the forecast while the cap is on: " + [...(g.ignoredWhileCapped || []).map((i) => i.label + " " + money(i.amount) + " " + when(i)), ...(g.planGroceryRunIgnored ? ["plan grocery run " + money(g.planGroceryRunIgnored.amount) + " every " + g.planGroceryRunIgnored.every + " days"] : [])].join("; "));
+      return;
+    }
+    case "grocery-cap": {
+      const v = pos[1] ?? opt.amount;
+      if (v === undefined || v === true) die("budget grocery-cap <amount>|off");
+      const off = ["off", "none", "remove", "0"].includes(String(v).toLowerCase());
+      const r = await call("PUT", "/api/grocery-cap", { amount: off ? null : String(v) }, bot);
+      console.log(r.unchanged ? "No change." : r.groceryCap ? `Grocery cap set to ${money(r.groceryCap.amount)} a month.` : "Grocery cap removed (the forecast uses the dated grocery items again).");
+      return;
+    }
+    case "fun": {
+      const month = opt.month && opt.month !== true ? String(opt.month) : "";
+      if (month && !/^\d{4}-\d{2}$/.test(month)) die("--month must look like 2026-11");
+      const g = await call("GET", "/api/fun" + (month ? "?month=" + month : ""), null, bot);
+      if (opt.json) { console.log(JSON.stringify(g, null, 2)); return; }
+      const span = g.state === "past" ? "final" : g.state === "future" ? "not started" : "so far";
+      console.log(`Fun money ${g.month} (${span}, tracking only): spent ${money(g.spent)}.`);
+      if (g.cap === null) console.log("No budget set (set one with: budget fun-cap 100).");
+      else console.log(`Budget ${money(g.cap)}: ${g.remaining < 0 ? "over by " + money(-g.remaining) : money(g.remaining) + " left"}${g.level === "near" ? " (close to the budget)" : ""}.`);
+      if ((g.entries || []).length) console.log("Entries:");
+      for (const e of g.entries || []) console.log(`  ${e.date}  ${e.label}  -${money(e.amount)}   id=${e.id}`);
+      return;
+    }
+    case "eating-out":
+    case "eatingout":
+    case "eatout": {
+      const month = opt.month && opt.month !== true ? String(opt.month) : "";
+      if (month && !/^\d{4}-\d{2}$/.test(month)) die("--month must look like 2026-11");
+      const g = await call("GET", "/api/eating-out" + (month ? "?month=" + month : ""), null, bot);
+      if (opt.json) { console.log(JSON.stringify(g, null, 2)); return; }
+      const span = g.state === "past" ? "final" : g.state === "future" ? "not started" : `${g.daysLeft} day${g.daysLeft === 1 ? "" : "s"} left`;
+      if (g.cap === null) console.log(`Eating out ${g.month} (${span}): spent ${money(g.spent)}. No cap set (set one with: budget eating-out-cap 150).`);
+      else console.log(`Eating out ${g.month} (${span}): spent ${money(g.spent)} of ${money(g.cap)} cap. ${g.remaining < 0 ? "Over by " + money(-g.remaining) : "Left " + money(g.remaining)}${g.level === "near" ? " (close to the cap)" : ""}${g.perDayLeft ? ", about " + money(g.perDayLeft) + " a day" : ""}.`);
+      if ((g.places || []).length) { console.log("By place:"); const w = Math.max(...g.places.map((x) => x.place.length)); for (const x of g.places) console.log(`  ${x.place.padEnd(w)}  ${money(x.amount).padStart(10)}  (${x.count} spend${x.count === 1 ? "" : "s"}, ${Math.round(x.share * 100)}%)`); }
+      if ((g.entries || []).length) console.log("Spends:");
+      for (const e of g.entries || []) console.log(`  ${e.date}  ${e.label}  ${money(e.amount)}   id=${e.id}`);
+      if (!(g.entries || []).length) console.log("Nothing logged. Add one with: budget spend --amount 30 --what \"DashDine\" --category \"Eating out\"");
+      return;
+    }
+    case "shopping":
+    case "shop": {
+      const month = opt.month && opt.month !== true ? String(opt.month) : "";
+      if (month && !/^\d{4}-\d{2}$/.test(month)) die("--month must look like 2026-11");
+      const g = await call("GET", "/api/shopping" + (month ? "?month=" + month : ""), null, bot);
+      if (opt.json) { console.log(JSON.stringify(g, null, 2)); return; }
+      const span = g.state === "past" ? "final" : g.state === "future" ? "not started" : `${g.daysLeft} day${g.daysLeft === 1 ? "" : "s"} left`;
+      if (g.cap === null) console.log(`Shopping ${g.month} (${span}): spent ${money(g.spent)}. No cap set (set one with: budget shopping-cap 200).`);
+      else console.log(`Shopping ${g.month} (${span}): spent ${money(g.spent)} of ${money(g.cap)} cap. ${g.remaining < 0 ? "Over by " + money(-g.remaining) : "Left " + money(g.remaining)}${g.level === "near" ? " (close to the cap)" : ""}${g.perDayLeft ? ", about " + money(g.perDayLeft) + " a day" : ""}.`);
+      if ((g.stores || []).length) { console.log("By store:"); const w = Math.max(...g.stores.map((x) => x.store.length)); for (const x of g.stores) console.log(`  ${x.store.padEnd(w)}  ${money(x.amount).padStart(10)}  (${x.count} spend${x.count === 1 ? "" : "s"}, ${Math.round(x.share * 100)}%)`); }
+      if ((g.entries || []).length) console.log("Spends:");
+      for (const e of g.entries || []) console.log(`  ${e.date}  ${e.label}  ${money(e.amount)}   id=${e.id}`);
+      if (!(g.entries || []).length) console.log("Nothing logged. Add one with: budget spend --amount 50 --what \"ShopSphere\" --category Shopping");
+      return;
+    }
+    case "shopping-cap":
+    case "shop-cap": {
+      const v = pos[1] ?? opt.amount;
+      if (v === undefined || v === true) die("budget shopping-cap <amount>|off");
+      const off = ["off", "none", "remove", "0"].includes(String(v).toLowerCase());
+      const r = await call("PUT", "/api/shopping-cap", { amount: off ? null : String(v) }, bot);
+      console.log(r.unchanged ? "No change." : r.shoppingCap ? `Shopping cap set to ${money(r.shoppingCap.amount)} a month (display only; forecast unchanged).` : "Shopping cap removed.");
+      return;
+    }
+        case "eating-out-cap":
+    case "eatingout-cap":
+    case "eatout-cap": {
+      const v = pos[1] ?? opt.amount;
+      if (v === undefined || v === true) die("budget eating-out-cap <amount>|off");
+      const off = ["off", "none", "remove", "0"].includes(String(v).toLowerCase());
+      const r = await call("PUT", "/api/eating-out-cap", { amount: off ? null : String(v) }, bot);
+      console.log(r.unchanged ? "No change." : r.eatingOutCap ? `Eating out cap set to ${money(r.eatingOutCap.amount)} a month (display only; forecast unchanged).` : "Eating out cap removed.");
+      return;
+    }
+case "fun-cap": {
+      const v = pos[1] ?? opt.amount;
+      if (v === undefined || v === true) die("budget fun-cap <amount>|off");
+      const off = ["off", "none", "remove", "0"].includes(String(v).toLowerCase());
+      const r = await call("PUT", "/api/fun-cap", { amount: off ? null : String(v) }, bot);
+      console.log(r.unchanged ? "No change." : r.funCap ? `Fun money budget set to ${money(r.funCap.amount)} a month (tracking only).` : "Fun money budget removed.");
+      return;
+    }
+    case "shift": {
+      if (opt.amount === undefined || opt.amount === true) die("--amount is required (expected pay for the shift)");
+      if (!opt.date || opt.date === true) die("--date is required (the day she worked, YYYY-MM-DD)");
+      if (!opt.paid || opt.paid === true) {
+        const r = await call("GET", "/api/shifts?paydaysAfter=" + encodeURIComponent(opt.date), null, bot);
+        die(`--paid is required (the day the shift's pay is deposited).${(r.paydays || []).length ? " Their regular paydays after " + opt.date + ": " + r.paydays.join(", ") + "." : ""}\nExample: budget shift --amount ${opt.amount} --date ${opt.date} --paid ${(r.paydays || [])[0] || "YYYY-MM-DD"} --bot "${bot}"`);
+      }
+      const body = { amount: opt.amount, date: opt.date, paid: opt.paid };
+      if (opt.hours !== undefined && opt.hours !== true) body.hours = opt.hours;
+      if (opt.note !== undefined && opt.note !== true) body.note = opt.note;
+      const { shift, lands } = await call("POST", "/api/shifts", body, bot);
+      console.log(`Logged ${shift.label}${shift.hours ? ", " + shift.hours + " h" : ""}: +${money(shift.amount)} paid ${shift.schedule.date}${lands !== shift.schedule.date ? " (lands " + lands + ", business day before)" : ""}  id=${shift.id}`);
+      return;
+    }
+    case "shift-update": {
+      if (!pos[1]) die("budget shift-update <id> [--amount X] [--date D] [--paid D] [--hours H|none] [--note ...]");
+      const body = {};
+      for (const k of ["amount", "date", "paid", "note"]) if (opt[k] !== undefined && opt[k] !== true) body[k] = opt[k];
+      if (opt.hours !== undefined) body.hours = opt.hours === true || opt.hours === "none" ? null : opt.hours;
+      if (!Object.keys(body).length) die("Nothing to change");
+      const { shift, unchanged, lands } = await call("PATCH", "/api/shifts/" + encodeURIComponent(pos[1]), body, bot);
+      console.log(unchanged ? "No change." : `Updated ${shift.label}: +${money(shift.amount)} paid ${shift.schedule.date}${lands && lands !== shift.schedule.date ? " (lands " + lands + ")" : ""}`);
+      return;
+    }
+    case "shift-delete":
+    case "shift-remove": {
+      if (!pos[1]) die("budget shift-delete <id>");
+      await call("DELETE", "/api/shifts/" + encodeURIComponent(pos[1]), null, bot);
+      console.log("Deleted shift " + pos[1]);
+      return;
+    }
+    case "shifts": {
+      const month = opt.month && opt.month !== true ? String(opt.month) : "";
+      if (month && !/^\d{4}-\d{2}$/.test(month)) die("--month must look like 2026-11");
+      const r = await call("GET", "/api/shifts" + (month ? "?month=" + month : ""), null, bot);
+      if (opt.json) { console.log(JSON.stringify(r, null, 2)); return; }
+      console.log(`Shift income (${r.who}'s picked-up shifts) ${month ? "paid in " + month : "all"}: ${money(r.total)} from ${r.count} shift${r.count === 1 ? "" : "s"}${r.hours !== null ? ", " + r.hours + " h" : ""}${r.inForecast !== r.total ? " (" + money(r.inForecast) + " after the " + r.balanceDate + " balance date, in the forecast)" : ""}.`);
+      for (const e of r.shifts) console.log(`  worked ${e.shiftDate}${e.hours !== null ? "  " + String(e.hours).padStart(5) + " h" : "         "}  +${money(e.amount).padStart(9)}  paid ${e.lands}${e.moved ? " (due " + e.paid + ")" : ""}${e.on ? "" : " [off]"}${e.beforeBalance ? " [before balance date]" : ""}${e.note ? "  " + e.note : ""}   id=${e.id}`);
+      return;
+    }
+    case "invest":
+    case "investments": {
+      const sub = pos[1] || "summary";
+      if (sub === "summary") {
+        const g = await call("GET", "/api/invest", null, bot);
+        if (opt.json) { console.log(JSON.stringify(g, null, 2)); return; }
+        if (!g.hasSnapshots) { console.log("Investments: no snapshot yet." + (g.storageReady === false ? " (D1 migration 0003 not applied.)" : "")); return; }
+        const pct = (n) => (n === null || n === undefined ? "" : " (" + (n > 0.004 ? "+" : n < -0.004 ? "" : "") + n.toFixed(1) + "%)");
+        console.log(`Investments as of ${g.asOf}: book ${money(g.book)}, market ${money(g.market)}, gain ${g.gain > 0.004 ? "+" : ""}${money(g.gain)}${pct(g.gainPct)}.`);
+        for (const a of g.accounts || []) {
+          if (!a.hasSnapshot) { console.log(`  ${a.label}: no snapshot yet`); continue; }
+          const c = a.current;
+          console.log(`  ${a.label}: book ${money(c.book)}, market ${money(c.market)}, gain ${c.gain > 0.004 ? "+" : ""}${money(c.gain)}${pct(c.gainPct)}, cash ${money(c.cash)}${c.holdings.length ? "  " + c.holdings.map((h) => h.units + " " + h.ticker + " @ " + money(h.price)).join(", ") : ""}`);
+        }
+        for (const r of g.rooms || []) console.log(`${r.label} room ${money(r.amount)} as of ${r.asOf}${r.note ? " (" + r.note + ")" : ""}.`);
+        return;
+      }
+      if (sub === "list") {
+        const acc = opt.account && opt.account !== true ? String(opt.account) : "";
+        const g = await call("GET", "/api/invest" + (acc ? "?account=" + encodeURIComponent(acc) : ""), null, bot);
+        if (opt.json) { console.log(JSON.stringify(g, null, 2)); return; }
+        const snaps = g.snapshots || [];
+        const contribs = g.contributions || [];
+        if (acc) {
+          console.log(`${g.account || acc} snapshots (${snaps.length}):`);
+          for (const s of snaps) console.log(`  ${s.date}  cash ${money(s.cash)}  ${(s.holdings || []).map((h) => h.units + " " + h.ticker + " book " + money(h.bookCost) + " @ " + money(h.price)).join(", ") || "no holdings"}   id=${s.id}`);
+          console.log(`Contributions (${contribs.length}):`);
+          for (const c of contribs) console.log(`  ${c.date}  ${money(c.amount)}  ${c.source}   id=${c.id}`);
+          if (g.room) console.log(`Room ${money(g.room.amount)} as of ${g.room.asOf}${g.room.note ? " (" + g.room.note + ")" : ""}.`);
+          else console.log("No room set.");
+        } else {
+          if (!g.hasSnapshots && !(g.rooms || []).length) { console.log("Investments: no snapshot yet."); return; }
+          for (const a of g.accounts || []) {
+            if (!a.hasSnapshot) { console.log(`${a.label}: no snapshot yet`); continue; }
+            const c = a.current;
+            console.log(`${a.label} ${c.date}: book ${money(c.book)}, market ${money(c.market)}, cash ${money(c.cash)}${c.holdings.length ? "  " + c.holdings.map((h) => h.units + " " + h.ticker).join(", ") : ""}   id=${c.id}`);
+          }
+          for (const r of g.rooms || []) console.log(`${r.label} room ${money(r.amount)} as of ${r.asOf}${r.note ? " (" + r.note + ")" : ""}.`);
+        }
+        return;
+      }
+      if (sub === "snapshot" || sub === "snap") {
+        if (!opt.account || opt.account === true) die("budget invest snapshot --account RRSP|GOAL|TFSA --cash 12.34 [--holding TICKER:units:bookCost:price] [--date YYYY-MM-DD]");
+        const holdings = Array.isArray(opt.holding) ? opt.holding : (opt.holding && opt.holding !== true ? [opt.holding] : []);
+        const body = { account: opt.account, cash: opt.cash ?? 0, holdings, date: opt.date && opt.date !== true ? opt.date : undefined };
+        const r = await call("POST", "/api/invest/snapshots", body, bot);
+        const s = r.snapshot;
+        console.log(`Logged ${s.account} snapshot on ${s.date}: cash ${money(s.cash)}${(s.holdings || []).length ? ", " + s.holdings.map((h) => h.units + " " + h.ticker).join(", ") : ""}  id=${s.id}`);
+        return;
+      }
+      if (sub === "contribution" || sub === "contrib") {
+        if (!opt.account || opt.account === true || opt.amount === undefined || opt.amount === true || !opt.source || opt.source === true) die("budget invest contribution --account GOAL --amount 150 --source pay [--date YYYY-MM-DD]");
+        const body = { account: opt.account, amount: opt.amount, source: opt.source, date: opt.date && opt.date !== true ? opt.date : undefined };
+        const r = await call("POST", "/api/invest/contributions", body, bot);
+        const c = r.contribution;
+        console.log(`Logged ${c.account} contribution ${money(c.amount)} from ${c.source} on ${c.date}  id=${c.id}`);
+        return;
+      }
+      if (sub === "room") {
+        if (!opt.account || opt.account === true) die("budget invest room --account TFSA --amount 6000 [--note ...] [--as-of DATE]  (or --amount off)");
+        const v = opt.amount;
+        if (v === undefined || v === true) die("budget invest room --account TFSA --amount 6000|off");
+        const off = ["off", "none", "remove"].includes(String(v).toLowerCase());
+        const body = { account: opt.account, amount: off ? null : String(v) };
+        if (opt.note !== undefined && opt.note !== true) body.note = opt.note;
+        if (opt["as-of"] && opt["as-of"] !== true) body.asOf = opt["as-of"];
+        const r = await call("PUT", "/api/invest/room", body, bot);
+        console.log(r.unchanged ? "No change." : r.room ? `${r.room.account} room set to ${money(r.room.room)} as of ${r.room.asOf}${r.room.note ? " (" + r.room.note + ")" : ""}.` : "Room removed.");
+        return;
+      }
+      die("budget invest summary|list|snapshot|contribution|room");
+    }
+    case "undo": { const r = await call("POST", "/api/undo", {}, bot); console.log(`Undid: ${r.undid.summary} (by ${r.undid.actor})`); return; }
+    default: die("Unknown command " + cmd + "\n\n" + HELP);
+  }
+})().catch((e) => die(e.message));

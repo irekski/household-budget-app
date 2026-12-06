@@ -1,0 +1,25 @@
+// Expected vs actual income (pure): rows come from the month's scheduled deposits; actuals ride on the item.
+import { SEED_ITEMS, SEED_PLAN } from "../src/seed.js";
+import { monthBudget, incomeActuals, incomeOccurrences } from "../src/ui/month.js";
+let pass = 0, fail = 0;
+const ok = (n, c, x = "") => { (c ? pass++ : fail++); if (!c || process.env.VERBOSE) console.log((c ? "PASS " : "FAIL ") + n + (x ? "  (" + x + ")" : "")); };
+const items = SEED_ITEMS.map((i) => ({ ...i }));
+const today = "2026-11-10";
+const m = monthBudget(items, SEED_PLAN, {}, "2026-11", today);
+let a = incomeActuals(m, items, today);
+ok("One row per expected deposit in the month", a.rows.filter((r) => r.expected !== null).length === m.entries.filter((e) => e.kind === "in").length);
+ok("Expected total = month's Coming in", Math.abs(a.totals.expected - m.totalIn) < 0.005, `${a.totals.expected} vs ${m.totalIn}`);
+ok("Nothing recorded: every scheduled row is pending, nothing received", a.rows.every((r) => r.oneoff || r.status === "pending") && a.totals.receivedCount === a.rows.filter((r) => r.oneoff && r.expectedDate <= today).length);
+const payA = items.find((i) => i.id === "pay-a");
+const occ = incomeOccurrences(payA, "2026-11-01", "2026-11-30");
+ok("Occurrences use the business-day rule", occ.join() === "2026-11-05,2026-11-20" && incomeOccurrences(payA, "2026-12-01", "2026-12-31")[0] === "2026-12-04", occ.join());
+const withAct = items.map((i) => (i.id === "pay-a" ? { ...i, actuals: { "2026-11-05": { amount: 2095.12, date: "2026-11-05" }, "2026-11-07": { amount: 5, date: "2026-11-07" } } } : i));
+a = incomeActuals(m, withAct, today);
+const r5 = a.rows.find((r) => r.id === "pay-a" && r.expectedDate === "2026-11-05");
+ok("Recorded actual shows with a signed difference", r5 && r5.status === "received" && r5.diff === -4.88 && r5.actual.amount === 2095.12);
+ok("An actual off the schedule still shows (flagged), so nothing recorded disappears", a.rows.some((r) => r.orphan && r.expectedDate === "2026-11-07"));
+ok("Totals: actual, expected for received, diff, pending", a.totals.actual === 2100.12 && a.totals.expectedReceived === 2100 && a.totals.diff === -4.88 && Math.abs(a.totals.pending - (a.totals.expected - 2100 - a.rows.filter((r) => r.oneoff && r.actual).reduce((s, r) => s + r.expected, 0))) < 0.01, JSON.stringify(a.totals));
+const fut = incomeActuals(m, items, "2026-10-01");
+ok("Before the month nothing is late", fut.rows.every((r) => !r.late));
+console.log(`income-actuals: ${pass} passed, ${fail} failed`);
+if (fail) process.exit(1);

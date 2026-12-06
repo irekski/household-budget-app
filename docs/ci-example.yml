@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test (fresh local D1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+      - name: Unit tests (no server)
+        run: |
+          set -e
+          for t in billdates card-dates cash cashchart eating-out grocery fun holidays income-actuals invest layout-css leftrent paydates received-balance shopping views; do
+            echo "::group::$t"
+            node "tests/$t.mjs"
+            echo "::endgroup::"
+          done
+
+      - name: Throwaway local credentials for wrangler dev
+        # Random values made fresh for this run only.
+        run: |
+          printf 'BUDGET_PASSWORD=ci-%s\nBOT_TOKEN=ci-%s\n' "$(openssl rand -hex 12)" "$(openssl rand -hex 24)" > .dev.vars
+
+      - name: Fresh local D1 with migrations
+        run: npx wrangler d1 migrations apply budget --local
+
+      - name: Start local worker
+        run: |
+          nohup npx wrangler dev --local --port 8787 > wrangler-dev.log 2>&1 &
+          for i in $(seq 1 60); do
+            curl -sf -o /dev/null http://127.0.0.1:8787/robots.txt && exit 0
+            sleep 1
+          done
+          cat wrangler-dev.log; exit 1
+
+      - name: API tests against the local worker
+        run: node tests/api-test.mjs
+
+      - name: Worker log on failure
+        if: failure()
+        run: cat wrangler-dev.log || true

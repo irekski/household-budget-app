@@ -1,0 +1,17 @@
+name = "household-budget-app"
+main = "src/worker.js"
+compatibility_date = "2026-04-01"
+workers_dev = true
+
+[build]
+command = "node build.mjs"
+watch_dir = "src/ui"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "budget"
+# Replace with the id printed by `npx wrangler d1 create budget` before deploying.
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# Secrets (set with `npx wrangler secret put <NAME>`, never in this file): BUDGET_PASSWORD, BOT_TOKEN
